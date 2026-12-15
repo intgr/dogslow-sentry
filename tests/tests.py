@@ -119,3 +119,44 @@ def test_log_to_sentry(settings, client, capture_events):
     # XXX Is checking the stack trace too racy?
     assert exception["stacktrace"]["frames"][-1]["module"] == "tests.urls"
     assert exception["stacktrace"]["frames"][-1]["function"] == "slow_view"
+
+
+class SentryTagMiddleware:
+    """Marks each request on the Sentry isolation scope, before Dogslow
+    snapshots it."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        sentry_sdk.set_tag("probe-req", request.path_info.strip("/"))
+        return self.get_response(request)
+
+
+def test_sentry_context_is_per_request(settings, client, capture_events):
+    # Watchdog events must carry the context of their own request: neither
+    # stale scope data from earlier requests (the watchdog thread's own
+    # scopes) nor missing request data (Sentry's request event processors
+    # must run for the event).
+    settings.DOGSLOW_TIMER = 0.2
+    settings.DOGSLOW_SENTRY = True
+    settings.MIDDLEWARE = [
+        "tests.tests.SentryTagMiddleware",
+        "dogslow_sentry.WatchdogMiddleware",
+    ]
+
+    sentry_sdk.init()
+    events = capture_events()
+
+    client.get("/slow-a")
+    client.get("/slow-b")
+    assert len(events) == 2
+
+    event_a, event_b = events
+    assert event_a["tags"]["probe-req"] == "slow-a"
+    assert event_b["tags"]["probe-req"] == "slow-b"
+    # Sentry's request event processor (registered on the request's current
+    # scope) must run for the event; it always creates the "request" key.
+    # (Its request-data fields need a real WSGI server: the Django test
+    # client bypasses Sentry's WSGI middleware.)
+    assert "request" in event_b
