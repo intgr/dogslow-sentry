@@ -92,6 +92,9 @@ Unreleased (2026-02-01)
 * Dropped Python 3.7 - 3.9 support, now requires Python 3.10+.
 * Enabled CI testing with Python 3.13, 3.14 and Django 5.1, 5.2.
 * Migrated to pyproject.toml and uv package manager.
+* Replaced `sentry_sdk.Hub` (removed in sentry-sdk 3.x) with a snapshot of the
+  request thread's Sentry scope, so watchdog events keep working with
+  sentry-sdk 3.x and inherit the request's context.
 
 2.0.1 (2023-12-08)
 
