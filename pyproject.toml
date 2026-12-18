@@ -40,6 +40,7 @@ license = {text = "GNU LGPL"}
 [dependency-groups]
 test = [
     "pytest>=8.3.5",
+    "pytest-cov>=7.1.0",
     "pytest-django>=4.11.1",
     "sentry-sdk>=2.41.0",
 ]

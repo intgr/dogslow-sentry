@@ -42,3 +42,14 @@ jobs:
         python-version: "3.10"
     - name: Type check with mypy
       run: uv run --locked --group typecheck python -m mypy
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install uv & Python 3.13
+      uses: astral-sh/setup-uv@v10.4.0
+      with:
+        python-version: "3.13"
+    - name: Run tests with coverage
+      run: uv run --locked --group test python -m pytest --cov=dogslow_sentry --cov-report=term-missing --cov-fail-under=99
