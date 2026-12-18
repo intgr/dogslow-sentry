@@ -94,10 +94,7 @@ class Timer(threading.Thread):
         try:
             self.die = True
             if cancel_jobs:
-                # NB! pre-existing bug: assigns `self.jobs` (no underscore)
-                # instead of clearing `self._jobs`; kept as-is to avoid a
-                # behavior change in this PR.
-                self.jobs: list[Any] = []
+                self._jobs.clear()
             self.lock.notify()
         finally:
             self.lock.release()

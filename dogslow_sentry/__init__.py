@@ -143,7 +143,7 @@ def frames_to_traceback(
 
 class WatchdogMiddleware:
     get_response: Optional[GetResponse]
-    interval: int
+    interval: float
     timer: Optional[Timer]
     timer_init_lock: threading.Lock
 
@@ -152,7 +152,9 @@ class WatchdogMiddleware:
             raise MiddlewareNotUsed
         else:
             self.get_response = get_response
-            self.interval = int(getattr(settings, "DOGSLOW_TIMER", 25))
+            # NB! Not int(): sub-second values like DOGSLOW_TIMER=0.2 are valid
+            # (run_later takes a float timeout); truncating broke them.
+            self.interval = float(getattr(settings, "DOGSLOW_TIMER", 25))
             # Django inits middleware when application starts
             # (it used to do this only when the first request is served).
             # uWSGI pre-forking prevents the timer from working properly

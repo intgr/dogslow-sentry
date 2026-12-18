@@ -94,6 +94,11 @@ Unreleased (2026-02-01)
 * Migrated to pyproject.toml and uv package manager.
 * Added type annotations to the ``dogslow_sentry`` package and a mypy-based
   ``typecheck`` CI job (django-stubs included).
+* Fixed ``Timer.shutdown(cancel_jobs=True)``: it assigned to a stray ``jobs``
+  attribute instead of clearing the pending ``_jobs``, so jobs were never
+  cancelled and the timer thread could not exit.
+* ``DOGSLOW_TIMER`` is no longer truncated to ``int`` — sub-second values
+  (e.g. ``0.2``) now work as intended.
 
 2.0.1 (2023-12-08)
 
