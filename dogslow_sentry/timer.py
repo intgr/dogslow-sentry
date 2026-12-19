@@ -1,18 +1,22 @@
+from collections.abc import Callable
 from functools import partial
 import logging
 import threading
 import time
+from typing import Any, Optional, TypeVar
+
+_T = TypeVar("_T")
 
 
-class TimerTask(object):
-    def __init__(self, callable_, *args, **kwargs):
+class TimerTask:
+    def __init__(self, callable_: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         self._callable = partial(callable_, *args, **kwargs)
         self._finished = False
 
-    def is_finished(self):
+    def is_finished(self) -> bool:
         return self._finished
 
-    def run(self):
+    def run(self) -> None:
         try:
             self._callable()
         except:
@@ -31,15 +35,29 @@ class Timer(threading.Thread):
     """
 
     def __init__(
-        self, group=None, target=None, name=None, args=(), kwargs=None, verbose=None
-    ):
-        super().__init__(group, target, name, args, kwargs)
+        self,
+        group: Optional[str] = None,
+        target: Optional[Callable[..., Any]] = None,
+        name: Optional[str] = None,
+        args: tuple[Any, ...] = (),
+        kwargs: Optional[dict[str, Any]] = None,
+        verbose: Optional[Any] = None,
+    ) -> None:
+        # threading.Thread types the deprecated `group` parameter as None;
+        # this class historically accepted and forwarded it unchanged.
+        super().__init__(group, target, name, args, kwargs)  # type: ignore[arg-type]
 
         self.lock = threading.Condition()
-        self._jobs = []
+        self._jobs: list[tuple[TimerTask, float]] = []
         self.die = False
 
-    def run_later(self, callable_, timeout, *args, **kwargs):
+    def run_later(
+        self,
+        callable_: Callable[..., _T],
+        timeout: float,
+        *args: Any,
+        **kwargs: Any,
+    ) -> TimerTask:
         """
         Schedules the specified callable for delayed execution.
 
@@ -63,7 +81,7 @@ class Timer(threading.Thread):
         finally:
             self.lock.release()
 
-    def cancel(self, timer_task):
+    def cancel(self, timer_task: TimerTask) -> None:
         self.lock.acquire()
         try:
             self._jobs = [job for job in self._jobs if job[0] is not timer_task]
@@ -71,24 +89,24 @@ class Timer(threading.Thread):
         finally:
             self.lock.release()
 
-    def shutdown(self, cancel_jobs=False):
+    def shutdown(self, cancel_jobs: bool = False) -> None:
         self.lock.acquire()
         try:
             self.die = True
             if cancel_jobs:
-                self.jobs = []
+                self._jobs.clear()
             self.lock.notify()
         finally:
             self.lock.release()
 
-    def _get_sleep_time(self):
+    def _get_sleep_time(self) -> float:
         if not self._jobs:
             return 0
         else:
             job, scheduled_at = self._jobs[0]
             return scheduled_at - time.time()
 
-    def run(self):
+    def run(self) -> None:
         while True:
             self.lock.acquire()
             job = None
