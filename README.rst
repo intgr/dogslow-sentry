@@ -92,6 +92,11 @@ Unreleased (2026-02-01)
 * Dropped Python 3.7 - 3.9 support, now requires Python 3.10+.
 * Enabled CI testing with Python 3.13, 3.14 and Django 5.1, 5.2.
 * Migrated to pyproject.toml and uv package manager.
+* Added type annotations to the ``dogslow_sentry`` package and a mypy-based
+  ``typecheck`` CI job (django-stubs included).
+* Greatly expanded the test suite (middleware exemptions, query strings,
+  timer unit tests, failure paths) and added a CI coverage gate (>=99%).
+* Tests no longer leak Sentry SDK state between each other.
 
 2.0.1 (2023-12-08)
 
