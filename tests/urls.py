@@ -16,4 +16,6 @@ def slow_view(request):
 urlpatterns = [
     re_path(r"^$", okay_view),
     re_path(r"^slow$", slow_view),
+    re_path(r"^slow-a$", slow_view),
+    re_path(r"^slow-b$", slow_view),
 ]
