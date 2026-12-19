@@ -165,7 +165,7 @@ typecheck = [
 [package.metadata]
 requires-dist = [
     { name = "django", specifier = ">=2.2" },
-    { name = "sentry-sdk", specifier = ">=1.0" },
+    { name = "sentry-sdk", specifier = ">=1.0,<3.0" },
 ]
 
 [package.metadata.requires-dev]
