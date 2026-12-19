@@ -18,6 +18,7 @@ from django.core.mail.message import EmailMessage
 from django.http import HttpRequest
 from django.urls import resolve, Resolver404
 import sentry_sdk
+from sentry_sdk.scope import use_isolation_scope, use_scope
 
 from dogslow_sentry.timer import Timer
 
@@ -142,14 +143,29 @@ class WatchdogMiddleware(object):
         logger.log(log_level, msg, exc_info=exc_info)
 
     @staticmethod
-    def _log_to_sentry_sdk(exc_info, request: HttpRequest, hub: sentry_sdk.Hub):
-        # Copy Sentry Hub from original request thread
-        with sentry_sdk.Hub(hub) as hub:
-            # 'fingerprint' determines the behavior for grouping events.
-            # Stack trace is not useful, as Dogslow will likely hit different
-            # code every time.
-            # {{ transaction }} is URL with placeholders, e.g. "/blog/{post_id}"
-            hub.capture_exception(
+    def _log_to_sentry_sdk(
+        exc_info,
+        request: HttpRequest,
+        isolation_scope: sentry_sdk.Scope,
+        current_scope: sentry_sdk.Scope,
+    ):
+        # The scopes are snapshots of the Sentry scopes of the original
+        # request thread (Sentry scopes are thread-local), so the event
+        # inherits the request's context: user, tags, breadcrumbs, request
+        # data, etc.
+        #
+        # Install the snapshots as *this* (watchdog) thread's scopes while
+        # capturing: Sentry merges the capturing thread's scopes into the
+        # event and runs the event processors registered on them (which add
+        # the request data). Without this, the event would miss the request's
+        # context and would pick up stale scope data from this thread.
+        #
+        # 'fingerprint' determines the behavior for grouping events.
+        # Stack trace is not useful, as Dogslow will likely hit different
+        # code every time.
+        # {{ transaction }} is URL with placeholders, e.g. "/blog/{post_id}"
+        with use_isolation_scope(isolation_scope), use_scope(current_scope):
+            current_scope.capture_exception(
                 exc_info,
                 level="warning",
                 fingerprint=["{{ transaction }}", request.method],
@@ -217,7 +233,7 @@ class WatchdogMiddleware(object):
         return output.encode("utf-8", errors="surrogatepass")
 
     @staticmethod
-    def peek(request, thread_id, started, sentry_hub):
+    def peek(request, thread_id, started, sentry_isolation_scope, sentry_current_scope):
         try:
             frame = sys._current_frames()[thread_id]
 
@@ -262,9 +278,11 @@ class WatchdogMiddleware(object):
                     logger_name, exc_info, req_string
                 )
 
-            # This is passed only if DOGSLOW_SENTRY was enabled
-            if sentry_hub is not None:
-                WatchdogMiddleware._log_to_sentry_sdk(exc_info, request, sentry_hub)
+            # These are passed only if DOGSLOW_SENTRY was enabled
+            if sentry_current_scope is not None:
+                WatchdogMiddleware._log_to_sentry_sdk(
+                    exc_info, request, sentry_isolation_scope, sentry_current_scope
+                )
 
         except Exception:
             logging.exception("Dogslow failed")
@@ -288,12 +306,17 @@ class WatchdogMiddleware(object):
         if not self._is_exempt(request):
             self._ensure_timer_initialized()
 
-            sentry_hub: Optional[sentry_sdk.Hub] = None
+            sentry_isolation_scope: Optional[sentry_sdk.Scope] = None
+            sentry_current_scope: Optional[sentry_sdk.Scope] = None
             if getattr(settings, "DOGSLOW_SENTRY", False):
-                # To inherit Sentry context from the original request thread,
-                # we pass along Hub.current. See:
-                # https://forum.sentry.io/t/scopes-and-multithreading-in-python/5180
-                sentry_hub = sentry_sdk.Hub.current
+                # Snapshot the Sentry scopes of the request thread, so that
+                # events captured by the watchdog thread inherit its context
+                # (user, tags, breadcrumbs, request data). Sentry scopes are
+                # thread-local; tags/breadcrumbs/user live on the isolation
+                # scope, the transaction name and event processors on the
+                # current scope.
+                sentry_isolation_scope = sentry_sdk.get_isolation_scope().fork()
+                sentry_current_scope = sentry_sdk.get_current_scope().fork()
 
             request.dogslow = self.timer.run_later(
                 WatchdogMiddleware.peek,
@@ -301,7 +324,8 @@ class WatchdogMiddleware(object):
                 request,
                 thread.get_ident(),
                 utcnow(),
-                sentry_hub,
+                sentry_isolation_scope,
+                sentry_current_scope,
             )
 
     def _ensure_timer_initialized(self):
