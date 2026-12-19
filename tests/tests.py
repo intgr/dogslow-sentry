@@ -119,3 +119,39 @@ def test_log_to_sentry(settings, client, capture_events):
     # XXX Is checking the stack trace too racy?
     assert exception["stacktrace"]["frames"][-1]["module"] == "tests.urls"
     assert exception["stacktrace"]["frames"][-1]["function"] == "slow_view"
+
+
+def test_shutdown_cancel_jobs_clears_pending():
+    """shutdown(cancel_jobs=True) must actually discard pending jobs.
+
+    Regression test: the old code assigned to a stray `self.jobs` attribute
+    instead of clearing `self._jobs`, so pending jobs survived shutdown and
+    the timer thread never exited while jobs remained.
+    """
+    from dogslow_sentry.timer import Timer
+
+    timer = Timer()
+    timer.start()
+    try:
+        timer.run_later(lambda: None, 100)
+        assert len(timer._jobs) == 1
+        timer.shutdown(cancel_jobs=True)
+        assert timer._jobs == []
+        assert not hasattr(timer, "jobs")
+        timer.join(timeout=5)
+        assert not timer.is_alive()
+    finally:
+        if timer.is_alive():
+            timer.join(timeout=1)
+
+
+def test_dogslow_timer_accepts_subsecond_values(settings, client, tmpdir):
+    """DOGSLOW_TIMER=0.2 must not be truncated to 0 (int()).
+
+    Regression test: the watchdog interval is a float timeout; truncating it
+    made sub-second values fire immediately instead of after the delay.
+    """
+    settings.DOGSLOW_TIMER = 0.2
+    settings.DOGSLOW_OUTPUT = str(tmpdir)
+    middleware = dogslow_sentry.WatchdogMiddleware(get_response=lambda r: None)
+    assert middleware.interval == 0.2
