@@ -8,7 +8,7 @@ import socket
 import sys
 import tempfile
 from types import FrameType, TracebackType
-from typing import Optional
+from typing import Any, Callable, Optional, Union
 import _thread as thread
 import linecache
 
@@ -16,45 +16,68 @@ from django.conf import settings
 from django.core.exceptions import MiddlewareNotUsed
 from django.core.mail.message import EmailMessage
 from django.http import HttpRequest
+
+# HttpResponseBase is not exported from django.http until Django 4.1;
+# import it from django.http.response so Django 3.2/4.0 keep working.
+from django.http.response import HttpResponseBase
 from django.urls import resolve, Resolver404
 import sentry_sdk
 
 from dogslow_sentry.timer import Timer
 
-_sentinel = object()
+
+# Django middleware contract (get_response passed by the handler, may be
+# None for middleware used standalone in tests).
+GetResponse = Callable[[HttpRequest], Any]
+
+# exc_info as accepted by logging and Sentry: (type, value, traceback)
+ExcInfo = tuple[type[BaseException], BaseException, Optional[TracebackType]]
+
+_sentinel: Any = object()
 
 
-def safehasattr(obj, name):
+def safehasattr(obj: Any, name: str) -> bool:
     return getattr(obj, name, _sentinel) is not _sentinel
 
 
-def utcnow():
+def utcnow() -> datetime:
     return datetime.now(tz=timezone.utc)
 
 
-class SafePrettyPrinter(pprint.PrettyPrinter, object):
-    def format(self, obj, context, maxlevels, level):
+class SafePrettyPrinter(pprint.PrettyPrinter):
+    def format(
+        self, obj: Any, context: Any, maxlevels: int, level: int
+    ) -> tuple[str, bool, bool]:
         try:
             return super().format(obj, context, maxlevels, level)
         except Exception:
             return object.__repr__(obj)[:-1] + " (bad repr)>", True, False
 
 
-def spformat(obj, depth=None):
+def spformat(obj: Any, depth: Optional[int] = None) -> str:
     return SafePrettyPrinter(indent=1, width=76, depth=depth).pformat(obj)
 
 
-def formatvalue(v):
+def formatvalue(v: Any) -> str:
     s = spformat(v, depth=1).replace("\n", "")
     if len(s) > 250:
         s = object.__repr__(v)[:-1] + " (really long repr)>"
     return "=" + s
 
 
-def stack(f, with_locals=False):
+def stack(f: Optional[FrameType], with_locals: bool = False) -> str:
     limit = getattr(sys, "tracebacklimit", None)
 
-    frames = []
+    frames: list[
+        tuple[
+            str,
+            int,
+            str,
+            Optional[str],
+            dict[str, Any],
+            inspect.ArgInfo,
+        ]
+    ] = []
     n = 0
     while f is not None and (limit is None or n < limit):
         lineno, co = f.f_lineno, f.f_code
@@ -62,11 +85,9 @@ def stack(f, with_locals=False):
         args = inspect.getargvalues(f)
 
         linecache.checkcache(filename)
-        line = linecache.getline(filename, lineno, f.f_globals)
+        line: Optional[str] = linecache.getline(filename, lineno, f.f_globals)
         if line:
             line = line.strip()
-        else:
-            line = None
 
         frames.append((filename, lineno, name, line, f.f_locals, args))
         f = f.f_back
@@ -74,14 +95,16 @@ def stack(f, with_locals=False):
     frames.reverse()
 
     out = []
-    for filename, lineno, name, line, localvars, args in frames:
+    for filename, lineno, name, line, localvars, argvalues in frames:
         out.append('  File "%s", line %d, in %s' % (filename, lineno, name))
         if line:
             out.append("    %s" % line.strip())
 
         if with_locals:
-            args = inspect.formatargvalues(formatvalue=formatvalue, *args)
-            out.append("\n      Arguments: %s%s" % (name, args))
+            argstr = inspect.formatargvalues(
+                formatvalue=formatvalue, *argvalues
+            )
+            out.append("\n      Arguments: %s%s" % (name, argstr))
 
         if with_locals and localvars:
             out.append("      Local variables:\n")
@@ -118,8 +141,13 @@ def frames_to_traceback(
     return tb
 
 
-class WatchdogMiddleware(object):
-    def __init__(self, get_response=None):
+class WatchdogMiddleware:
+    get_response: Optional[GetResponse]
+    interval: int
+    timer: Optional[Timer]
+    timer_init_lock: threading.Lock
+
+    def __init__(self, get_response: Optional[GetResponse] = None) -> None:
         if not getattr(settings, "DOGSLOW", True):
             raise MiddlewareNotUsed
         else:
@@ -133,7 +161,9 @@ class WatchdogMiddleware(object):
             self.timer_init_lock = threading.Lock()
 
     @staticmethod
-    def _log_to_custom_logger(logger_name, exc_info, req_string):
+    def _log_to_custom_logger(
+        logger_name: str, exc_info: ExcInfo, req_string: str
+    ) -> None:
         log_level = getattr(settings, "DOGSLOW_LOG_LEVEL", "WARNING")
         log_level = logging.getLevelName(log_level)
         logger = logging.getLogger(logger_name)
@@ -142,7 +172,9 @@ class WatchdogMiddleware(object):
         logger.log(log_level, msg, exc_info=exc_info)
 
     @staticmethod
-    def _log_to_sentry_sdk(exc_info, request: HttpRequest, hub: sentry_sdk.Hub):
+    def _log_to_sentry_sdk(
+        exc_info: ExcInfo, request: HttpRequest, hub: sentry_sdk.Hub
+    ) -> None:
         # Copy Sentry Hub from original request thread
         with sentry_sdk.Hub(hub) as hub:
             # 'fingerprint' determines the behavior for grouping events.
@@ -156,20 +188,28 @@ class WatchdogMiddleware(object):
             )
 
     @staticmethod
-    def _log_to_email(email_to, email_from, output, req_string):
-        if hasattr(email_to, "split"):
+    def _log_to_email(
+        email_to: Union[str, tuple[str, ...], list[str]],
+        email_from: str,
+        output: bytes,
+        req_string: str,
+    ) -> None:
+        recipients: Union[tuple[str, ...], list[str]]
+        if isinstance(email_to, str):
             # Looks like a string, but EmailMessage expects a sequence.
-            email_to = (email_to,)
+            recipients = (email_to,)
+        else:
+            recipients = email_to
         em = EmailMessage(
             "Slow Request Watchdog: %s" % req_string,
             output.decode("utf-8", "replace"),
             email_from,
-            email_to,
+            recipients,
         )
         em.send(fail_silently=True)
 
     @staticmethod
-    def _log_to_file(output):
+    def _log_to_file(output: bytes) -> None:
         fd, fn = tempfile.mkstemp(
             prefix="slow_request_",
             suffix=".log",
@@ -181,7 +221,9 @@ class WatchdogMiddleware(object):
             os.close(fd)
 
     @staticmethod
-    def _compose_output(frame, req_string, started, thread_id):
+    def _compose_output(
+        frame: Optional[FrameType], req_string: str, started: datetime, thread_id: int
+    ) -> bytes:
         output = (
             "Undead request intercepted at: %s\n\n"
             "%s\n"
@@ -217,7 +259,12 @@ class WatchdogMiddleware(object):
         return output.encode("utf-8", errors="surrogatepass")
 
     @staticmethod
-    def peek(request, thread_id, started, sentry_hub):
+    def peek(
+        request: HttpRequest,
+        thread_id: int,
+        started: datetime,
+        sentry_hub: Optional[sentry_sdk.Hub],
+    ) -> None:
         try:
             frame = sys._current_frames()[thread_id]
 
@@ -227,8 +274,9 @@ class WatchdogMiddleware(object):
                 request.META.get("HTTP_HOST"),
                 request.META.get("PATH_INFO"),
             )
-            if request.META.get("QUERY_STRING", ""):
-                req_string += "?" + request.META.get("QUERY_STRING")
+            query_string = request.META.get("QUERY_STRING", "")
+            if query_string:
+                req_string += "?" + query_string
 
             output = WatchdogMiddleware._compose_output(
                 frame, req_string, started, thread_id
@@ -269,7 +317,7 @@ class WatchdogMiddleware(object):
         except Exception:
             logging.exception("Dogslow failed")
 
-    def _is_exempt(self, request):
+    def _is_exempt(self, request: HttpRequest) -> bool:
         """
         Returns True if this request's URL resolves to a url pattern whose
         name is listed in settings.DOGSLOW_IGNORE_URLS.
@@ -277,16 +325,17 @@ class WatchdogMiddleware(object):
         exemptions = getattr(settings, "DOGSLOW_IGNORE_URLS", ())
         if exemptions:
             try:
-                match = resolve(request.META.get("PATH_INFO"))
+                match = resolve(request.META.get("PATH_INFO", ""))
             except Resolver404:
                 return False
-            return match and (match.url_name in exemptions)
+            return bool(match) and (match.url_name in exemptions)
         else:
             return False
 
-    def process_request(self, request):
+    def process_request(self, request: HttpRequest) -> None:
         if not self._is_exempt(request):
             self._ensure_timer_initialized()
+            assert self.timer is not None
 
             sentry_hub: Optional[sentry_sdk.Hub] = None
             if getattr(settings, "DOGSLOW_SENTRY", False):
@@ -295,16 +344,22 @@ class WatchdogMiddleware(object):
                 # https://forum.sentry.io/t/scopes-and-multithreading-in-python/5180
                 sentry_hub = sentry_sdk.Hub.current
 
-            request.dogslow = self.timer.run_later(
-                WatchdogMiddleware.peek,
-                self.interval,
+            # "dogslow" is a middleware-owned attribute on the request;
+            # Django's HttpRequest type doesn't declare it, so use setattr.
+            setattr(
                 request,
-                thread.get_ident(),
-                utcnow(),
-                sentry_hub,
+                "dogslow",
+                self.timer.run_later(
+                    WatchdogMiddleware.peek,
+                    self.interval,
+                    request,
+                    thread.get_ident(),
+                    utcnow(),
+                    sentry_hub,
+                ),
             )
 
-    def _ensure_timer_initialized(self):
+    def _ensure_timer_initialized(self) -> None:
         if not self.timer:
             with self.timer_init_lock:
                 # Double-checked locking reduces lock acquisition overhead
@@ -313,24 +368,30 @@ class WatchdogMiddleware(object):
                     self.timer.daemon = True
                     self.timer.start()
 
-    def _cancel(self, request):
+    def _cancel(self, request: HttpRequest) -> None:
         try:
             if safehasattr(request, "dogslow"):
-                self.timer.cancel(request.dogslow)
-                del request.dogslow
+                assert self.timer is not None
+                self.timer.cancel(getattr(request, "dogslow"))
+                delattr(request, "dogslow")
         except Exception:
             logging.exception("Failed to cancel Dogslow timer")
 
-    def process_response(self, request, response):
+    def process_response(
+        self, request: HttpRequest, response: HttpResponseBase
+    ) -> HttpResponseBase:
         self._cancel(request)
         return response
 
-    def process_exception(self, request, exception):
+    def process_exception(
+        self, request: HttpRequest, exception: BaseException
+    ) -> None:
         self._cancel(request)
 
-    def __call__(self, request):
+    def __call__(self, request: HttpRequest) -> HttpResponseBase:
         self.process_request(request)
 
+        assert self.get_response is not None
         response = self.get_response(request)
 
         return self.process_response(request, response)
